@@ -111,6 +111,8 @@ import { File, Paths } from 'expo-file-system';
 import * as DocumentPicker from 'expo-document-picker';
 import { pdfLines } from '../lib/pdfText';
 import { buildImport, calcCountsFromImport } from '../lib/salesImport';
+import * as ImagePicker from 'expo-image-picker';
+import { rowsFromWords, VISION_URL, visionRequest, wordsFromVision } from '../lib/ocrRows';
 import { balanceAt, CATS as CATS_BANK, chartOf as bankChart, checkTotals, cutOf as bankCut, EXPLAIN as BANK_EXPLAIN, explainOptions, MODES as BANK_MODES, mergeStatement, normalizeBank, parseStatement, periodsOf, removeAccount, shortAcc, suggestionsOf as bankTips, summarize as bankSummary, TURBO as BANK_TURBO, BANK_KEY } from '../lib/bank';
 import { Picker } from '@react-native-picker/picker';
 import Svg, { Circle, Defs, G, Line, LinearGradient, Path as SvgPath, Stop, Text as SvgText } from 'react-native-svg';
@@ -255,6 +257,7 @@ const BACK_IN = { duration: 240 };
 
 /** Ошибка внутри ворклета не должна ронять приложение: глотаем и пишем в лог JS. */
 const noop = () => {};
+const VISION_KEY = 'smeny.visionKey'; // ключ Google Cloud Vision («Импорт фото»), только локально
 const logWorkletErr = (m) => console.warn('[worklet] ' + m);
 function wErr(err) {
   'worklet';
@@ -3789,7 +3792,7 @@ function CalcSavedList({ calc, date: cur, accent, onPick }) {
 
 const CalcView = memo(function CalcView({
   calc, date, day, accent, linkedShift, manualOnDate, adj, onAdj, scrollRef, scrollY, scrollTop,
-  onPatchDay, onRole, onTime, onOpenRates, onReset, onShowShift, onOpenSection, onImportPdf,
+  onPatchDay, onRole, onTime, onOpenRates, onReset, onShowShift, onOpenSection, onImportPdf, onImportPhoto,
   slots = [1], slot = 1, onSlot, onAddSlot, dayTotal,
 }) {
 
@@ -4007,10 +4010,13 @@ const CalcView = memo(function CalcView({
           <Text style={[styles.actBtnTxt, { color: '#ff453a' }]}>Сбросить</Text>
         </ScaleButton>
       </Animated.View>
-      {/* отчёт продаж кассы (СТмах → PDF) → позиции «Кассы» и зерновой кофе */}
-      <Animated.View layout={ROW_LAYOUT}>
-        <ScaleButton style={[styles.actBtn, styles.okBtn, { marginTop: 0 }]} onPress={onImportPdf} accessibilityLabel="Импорт PDF отчёта кассы">
+      {/* отчёт продаж кассы (СТмах → PDF или фото чека) → позиции «Кассы» и зерновой кофе */}
+      <Animated.View style={styles.calcBtns} layout={ROW_LAYOUT}>
+        <ScaleButton style={[styles.actBtn, styles.okBtn, { marginTop: 0, flex: 1 }]} onPress={onImportPdf} accessibilityLabel="Импорт PDF отчёта кассы">
           <Text style={[styles.actBtnTxt, styles.solidTxt]}>Импорт PDF</Text>
+        </ScaleButton>
+        <ScaleButton style={[styles.actBtn, styles.okBtn, { marginTop: 0, flex: 1 }]} onPress={onImportPhoto} accessibilityLabel="Импорт фото отчёта кассы">
+          <Text style={[styles.actBtnTxt, styles.solidTxt]}>Импорт фото</Text>
         </ScaleButton>
       </Animated.View>
 
@@ -4913,7 +4919,16 @@ export default function App() {
   const [shNotes, setShNotes] = useState({ text: '', parsed: null }); // импорт смен: текст и разбор
   const [impClear, setImpClear] = useState(true); // импорт смен: убрать пустые заготовки
   const [toast, setToast] = useState(null); // { k, text, undo }
-  const [pdfImp, setPdfImp] = useState(null); // результат «Импорт PDF» до подтверждения
+  const [pdfImp, setPdfImp] = useState(null); // результат «Импорт PDF» / «Импорт фото» до подтверждения
+  // ключ Google Cloud Vision для «Импорт фото» — только на этом телефоне (репозиторий публичный)
+  const [visionKey, setVisionKey] = useState('');
+  const [visionDraft, setVisionDraft] = useState('');
+  const [photoBusy, setPhotoBusy] = useState(false);
+  useEffect(() => {
+    AsyncStorage.getItem(VISION_KEY)
+      .then((k) => k && setVisionKey(k))
+      .catch(noop);
+  }, []);
 
   // Расходы: показанная зарплата (индекс в PAYDAYS) + shared values пейджера
   const [pi, setPi] = useState(null);
@@ -5179,6 +5194,7 @@ export default function App() {
       reset: () => calcH.current.reset?.(),
       showShift: () => calcH.current.showShift?.(),
       importPdf: () => calcH.current.importPdf?.(),
+      importPhoto: () => calcH.current.importPhoto?.(),
     }),
     []
   );
@@ -6001,7 +6017,73 @@ export default function App() {
     setPdfImp(null);
     setSheet(null);
   };
-  calcH.current = { openRates: openCalcRates, reset: resetCalc, showShift: showCalcShift, importPdf };
+  /**
+   * «Импорт фото»: фото отчёта продаж → Google Cloud Vision (слова с рамками) → строки по высоте
+   * (название слева + число справа на одном уровне) → тот же разбор и та же шторка, что у PDF.
+   */
+  const importPhoto = () => {
+    if (photoBusy) return;
+    if (!visionKey) {
+      setVisionDraft('');
+      setSheet('visionKey');
+      return;
+    }
+    const run = async (camera) => {
+      try {
+        const perm = camera ? await ImagePicker.requestCameraPermissionsAsync() : { granted: true };
+        if (!perm.granted) {
+          Alert.alert('Нет доступа к камере', 'Разреши камеру в настройках телефона или выбери фото из галереи.');
+          return;
+        }
+        const opts = { mediaTypes: ['images'], base64: true, quality: 0.7 };
+        const res = camera ? await ImagePicker.launchCameraAsync(opts) : await ImagePicker.launchImageLibraryAsync(opts);
+        if (res.canceled || !res.assets || !res.assets[0] || !res.assets[0].base64) return;
+        setPhotoBusy(true);
+        setToast({ k: Date.now(), text: 'Распознаю отчёт…' });
+        const resp = await fetch(`${VISION_URL}?key=${encodeURIComponent(visionKey)}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(visionRequest(res.assets[0].base64)),
+        });
+        const json = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error((json.error && json.error.message) || `Ошибка сервера ${resp.status}`);
+        const lines = rowsFromWords(wordsFromVision(json));
+        const imp = buildImport(lines);
+        if (!imp.calc.length && !imp.drinks.length && !imp.coffee.length && !imp.unknown.length) {
+          Alert.alert('Ничего не нашлось', 'На фото не видно строк «название — количество». Сфоткай чек ровно, целиком и без бликов.');
+          return;
+        }
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(noop);
+        setPdfImp({ ...imp, file: 'Фото', src: 'photo' });
+        setSheet('pdfImp');
+      } catch (e) {
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(noop);
+        const msg = String(e?.message || e);
+        Alert.alert(
+          'Не получилось распознать фото',
+          /api key|permission|billing|disabled/i.test(msg)
+            ? `${msg}\n\nПроверь ключ: включён ли Cloud Vision API и привязан ли платёжный аккаунт.`
+            : msg,
+        );
+      } finally {
+        setPhotoBusy(false);
+      }
+    };
+    Alert.alert('Фото отчёта', 'Чек целиком, ровно, без бликов — названия и цифры должны быть в кадре.', [
+      { text: 'Сфоткать', onPress: () => run(true) },
+      { text: 'Из галереи', onPress: () => run(false) },
+      { text: 'Отмена', style: 'cancel' },
+    ]);
+  };
+  const saveVisionKey = () => {
+    const k = visionDraft.trim();
+    setVisionKey(k);
+    (k ? AsyncStorage.setItem(VISION_KEY, k) : AsyncStorage.removeItem(VISION_KEY)).catch(noop);
+    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(noop);
+    setToast({ k: Date.now(), text: k ? 'Ключ сохранён — жми «Импорт фото»' : 'Ключ удалён' });
+    setSheet(null);
+  };
+  calcH.current = { openRates: openCalcRates, reset: resetCalc, showShift: showCalcShift, importPdf, importPhoto };
 
   const saveExpense = () => {
     const amount = Number(form.amount) || 0;
@@ -7714,7 +7796,7 @@ export default function App() {
             </>
           ) : null;
         return {
-          title: 'Импорт PDF',
+          title: pdfImp.src === 'photo' ? 'Импорт фото' : 'Импорт PDF',
           onClose: () => {
             setPdfImp(null);
             closeSheet();
@@ -7727,6 +7809,9 @@ export default function App() {
               {block('Стаканы · в «Расход»', pdfImp.cups || [])}
               {block('Соусы · в «Расход»', pdfImp.sauces || [])}
               {block('Не распознано', pdfImp.unknown, true)}
+              {pdfImp.src === 'photo' && pdfImp.unknown.length ? (
+                <Text style={styles.fieldNote}>Проверь цифры с чеком: фото могло прочитаться неточно.</Text>
+              ) : null}
               <ScaleButton
                 style={[styles.actBtn, styles.okBtn, !n && { opacity: 0.45 }]}
                 onPress={() => n && applyPdfImport()}
@@ -7734,10 +7819,57 @@ export default function App() {
               >
                 <Text style={[styles.actBtnTxt, styles.solidTxt]}>Добавить в расчёт</Text>
               </ScaleButton>
+              {pdfImp.src === 'photo' ? (
+                <Pressable
+                  hitSlop={10}
+                  style={{ alignSelf: 'center', marginTop: 14 }}
+                  onPress={() => {
+                    setPdfImp(null);
+                    setVisionDraft('');
+                    setSheet('visionKey');
+                  }}
+                >
+                  <Text style={[styles.link, { color: accent }]}>Сменить ключ Vision</Text>
+                </Pressable>
+              ) : null}
             </>
           ),
         };
       }
+      case 'visionKey':
+        return {
+          title: 'Ключ для фото',
+          onClose: closeSheet,
+          body: (
+            <>
+              <Text style={styles.fieldNote}>
+                Фото распознаёт Google Cloud Vision (1000 фото в месяц бесплатно). Ключ хранится только на этом телефоне.
+                {'\n\n'}1. console.cloud.google.com → создай проект
+                {'\n'}2. Включи «Cloud Vision API» (попросит привязать карту — до 1000 фото в месяц не списывают)
+                {'\n'}3. APIs & Services → Credentials → Create credentials → API key
+                {'\n'}4. В настройках ключа ограничь его: API restrictions → только Cloud Vision API
+                {'\n'}5. Скопируй ключ и вставь сюда
+              </Text>
+              <View style={styles.field}>
+                <TextInput
+                  style={styles.input}
+                  value={visionDraft}
+                  onChangeText={setVisionDraft}
+                  placeholder={visionKey ? 'Новый ключ (пусто — удалить)' : 'AIza…'}
+                  placeholderTextColor="rgba(235,235,245,0.3)"
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  secureTextEntry
+                  returnKeyType="done"
+                  onSubmitEditing={saveVisionKey}
+                />
+              </View>
+              <ScaleButton style={[styles.actBtn, styles.okBtn]} onPress={saveVisionKey} accessibilityLabel="Сохранить ключ">
+                <Text style={[styles.actBtnTxt, styles.solidTxt]}>Сохранить</Text>
+              </ScaleButton>
+            </>
+          ),
+        };
       case 'calcQuick':
         return {
           title: 'Быстрый ввод',
@@ -8039,6 +8171,7 @@ export default function App() {
                     onReset={calcStable.reset}
                     onShowShift={calcStable.showShift}
                     onImportPdf={calcStable.importPdf}
+                    onImportPhoto={calcStable.importPhoto}
                   />
                 )}
               </View>
