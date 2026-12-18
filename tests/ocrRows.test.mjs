@@ -97,6 +97,8 @@ test('строки с фото идут в разбор как из PDF', () => 
   assert.equal(q.ks, 10);
   assert.equal(q.kpDv, 1);
   assert.equal(q.gsDv, 4);
+  assert.equal(imp.drinks.find((x) => x.label === 'Бон аква 0,5')?.qty, 1); // «Мин.вода без газа 0,5»
+  assert.deepEqual(imp.unknown, []);
 });
 
 test('ошибка Vision (неверный ключ) — понятное исключение; пустой ответ — пусто', () => {
