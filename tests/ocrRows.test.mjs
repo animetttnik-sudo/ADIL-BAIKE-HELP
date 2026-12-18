@@ -92,6 +92,11 @@ test('строки с фото идут в разбор как из PDF', () => 
   assert.equal(q.tg, 1);
   assert.equal(q.tk, 7);
   assert.equal(q.chili, 1);
+  assert.equal(q.gp, 3);
+  assert.equal(q.gs, 34);
+  assert.equal(q.ks, 10);
+  assert.equal(q.kpDv, 1);
+  assert.equal(q.gsDv, 4);
 });
 
 test('ошибка Vision (неверный ключ) — понятное исключение; пустой ответ — пусто', () => {
